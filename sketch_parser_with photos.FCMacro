@@ -1,0 +1,590 @@
+# -*- coding: utf-8 -*-
+
+__Version__ = '0.7.8'
+__Date__ = '2025-01-11'
+__License__ = 'LGPL-3.0-or-later'
+__Web__ = ''
+__Wiki__ = 'README.md'
+__Name__ = 'Objects To Python with Screenshots'
+__Comment__ = 'Exports objects from a FreeCAD project to a python script and takes screenshots'
+__Author__ = 'Christi'
+__Icon__ = 'ObjectsToPython.svg'
+__Help__ = 'ObjectsToPython/README.md'
+__Status__ = 'Alpha'
+__Requires__ = 'FreeCAD >= 0.19'
+__Communication__ = 'https://forum.freecadweb.org/viewtopic.php?f=22&t=34612'
+__Files__ = 'ObjectsToPython/README.md,ObjectsToPython/ObjectsToPython.ui,ObjectsToPython.svg'
+
+import os
+import re
+import tempfile
+
+import FreeCAD as app
+import FreeCADGui as gui
+import Part
+from FreeCAD import Vector, Placement
+
+# Global script lines buffer
+script_lines = []
+
+def add_script_line(line, indent=0):
+    spaces = ' ' * 4 * indent
+    script_lines.append(spaces + line)
+
+def add_body_line(line, indent=1):
+    add_script_line(line, indent)
+
+def varname(obj):
+    forbidden = [' ', '.', ',', '%', '+', '-', '*',
+                 '/', '(', ')', '[', ']', '=', '"', "'"]
+    l = obj.Label
+    for f in forbidden:
+        l = l.replace(f, '_')
+
+    if l[0].isdigit():
+        l = '_' + l
+    return l
+
+def expandSelection(selection):
+    addthis = []
+    for obj in selection:
+        if hasattr(obj, 'Group'):
+            addthis += obj.Group
+        if hasattr(obj, 'Source'):
+            addthis.append(obj.Source)
+        if hasattr(obj, 'Links'):
+            addthis += obj.Links
+
+    addcount = 0
+    for a in addthis:
+        if ((a not in selection)
+                and hasattr(obj, 'Name')
+                and hasattr(obj, 'TypeId')):
+            selection.insert(0, a)
+            addcount = addcount + 1
+
+    if addcount > 0:
+        expandSelection(selection)
+
+def addObject(doc, obj, objectlist):
+    objname = varname(obj)
+    add_body_line(f"{objname} = doc.addObject('{obj.TypeId}', '{objname}')")
+    defaultobj = doc.addObject(obj.TypeId, obj.Name + 'Default')
+    addProperties(obj, objname, defaultobj, objectlist)
+    addProperties(obj.ViewObject, objname + '.ViewObject',
+                  defaultobj.ViewObject, [])
+    doc.removeObject(obj.Name + 'Default')
+
+def addProperties(obj, objname, refobj, objectlist):
+    skipProperties = [
+            'AddSubShape',
+            'FullyConstrained',
+            'InternalShape',
+            'Label',
+            'MaterialName',
+            'Proxy',
+            'Shape',
+            'ShapeAppearance',
+            'ShapeMaterial',
+            'SuppressedShape',
+            'VisualLayerList',
+    ]
+
+    skipObjProp = [
+        ('Sketcher::SketchObject', 'Geometry'),
+        ('Sketcher::SketchObject', 'Constraints'),
+        ('PartDesign::Body', 'Origin'),
+        ('PartDesign::Body', 'Tip'),
+    ]
+
+    # Cf. https://github.com/FreeCAD/FreeCAD/blob/278ce803907ef72548d7ac761613038ac435c481/src/App/Property.h#L60
+    statuslist = [
+            'Immutable', 1,
+            'ReadOnly', 2,
+            'PropReadOnly', 24,
+            'PropOutput', 27, 
+    ]
+
+    def propIsReadonly(obj, propname):
+        statusnums = obj.getPropertyStatus(propname)
+        for status in statuslist:
+            if status in statusnums:
+                return True
+        return False
+
+    if obj.TypeId == 'Spreadsheet::Sheet':
+        addSpreadsheet(obj, objname)
+        return
+
+    if obj.TypeId == 'Sketcher::SketchObject':
+        addSketch(obj, objname)
+
+    for propname in obj.PropertiesList:
+        if ((propname not in skipProperties) 
+                and ((obj.TypeId, propname) not in skipObjProp) 
+                and not propIsReadonly(obj, propname)):
+            prop = obj.getPropertyByName(propname)
+            val = objectToText(prop, objectlist)
+
+            try:
+                refprop = refobj.getPropertyByName(propname)
+                defaultval = objectToText(refprop, objectlist)
+            except:
+                defaultval = None
+
+            if propname == 'Support':
+                val = val.replace('XY_Plane', 'doc.XY_Plane')
+                val = val.replace('XZ_Plane', 'doc.XZ_Plane')
+                val = val.replace('YZ_Plane', 'doc.YZ_Plane')
+
+            if propname == 'ExpressionEngine':
+                for expression in prop:
+                    add_body_line(objname + '.setExpression' +
+                                  str(expression).replace('<', '').replace('>', ''))
+
+            elif propname == '_Body':
+                add_body_line(f'{val}_Group.append({objname})')
+
+            elif (obj.TypeId, propname) == ('PartDesign::Body', 'Group'):
+                add_body_line(f'{objname}_Group = []')
+
+            elif (obj.TypeId, propname) == ('App::Part', 'Group'):
+                proplist = []
+                for pn in prop:
+                    proplist.append(varname(pn))
+
+                add_body_line(objname + '.Group = ' + str(proplist))
+
+            elif objectToText(prop, objectlist) is not None:
+                if val != defaultval:
+                    add_body_line(f'{objname}.{propname} = {val}')
+
+def objectToText(obj, objectlist=None):
+    if objectlist is None:
+        objectlist = []
+    if obj in objectlist:
+        return obj.Label
+
+    # Handle GeoFeature objects (planes, axes, etc.)
+    if hasattr(obj, 'TypeId') and hasattr(obj, 'Name'):
+        if obj.TypeId == 'App::Plane':
+            if obj.Label == 'XY_Plane':
+                return 'doc.XY_Plane'
+            elif obj.Label == 'XZ_Plane':
+                return 'doc.XZ_Plane'
+            elif obj.Label == 'YZ_Plane':
+                return 'doc.YZ_Plane'
+        elif obj.TypeId == 'App::Line':
+            if obj.Label == 'X_Axis':
+                return 'doc.X_Axis'
+            elif obj.Label == 'Y_Axis':
+                return 'doc.Y_Axis'
+            elif obj.Label == 'Z_Axis':
+                return 'doc.Z_Axis'
+        elif obj.TypeId == 'App::Origin':
+            if obj.Label == 'Origin':
+                return 'doc.Origin'
+        # For other GeoFeature objects, use their variable name
+        return varname(obj)
+
+    # how can I test if type(obj) is Base.Quantity ?
+    if hasattr(obj, 'Value') and hasattr(obj, 'Unit'):
+        return str(obj.Value)
+
+    if isinstance(obj, str):
+        return f"'{obj}'"
+
+    if isinstance(obj, bool):
+        return 'True' if obj else 'False'
+
+    if isinstance(obj, int):
+        return str(obj)
+
+    if isinstance(obj, float):
+        return floatstr(obj)
+
+    if isinstance(obj, Placement):
+        return f'Placement({objectToText(obj.Base)}, {objectToText(obj.Rotation)})'
+
+    if isinstance(obj, Part.Point):
+        return f'Part.Point(Vector({floatstr(obj.X)}, {floatstr(obj.Y)}, {floatstr(obj.Z)}))'
+
+    if isinstance(obj, Part.LineSegment):
+        return f'Part.LineSegment({obj.StartPoint}, {obj.EndPoint})'
+
+    if isinstance(obj, Part.Circle):
+        return f'Part.Circle({vecstr(obj.Center)}, {obj.Axis}, {floatstr(obj.Radius)})'
+
+    if isinstance(obj, Part.ArcOfCircle):
+        return f'Part.ArcOfCircle({objectToText(obj.Circle)}, {obj.FirstParameter}, {obj.LastParameter})'
+
+    if isinstance(obj, Part.Ellipse):
+        return f'Part.Ellipse({vecstr(obj.Center)}, {obj.MajorRadius}, {obj.MinorRadius})'
+
+    if isinstance(obj, Part.BSplineCurve):
+        poles = ''
+        komma = False
+        for p in obj.getPoles():
+            if komma:
+                poles += ', '
+            poles += vecstr(p)
+            komma = True
+
+        return f'Part.BSplineCurve([{poles}])'
+
+    if isinstance(obj, Part.Parabola):
+        return f'Part.Parabola({vecstr(obj.Focus)}, {vecstr(obj.Location)}, {vecstr(obj.Axis)})'
+
+    if isinstance(obj, Part.Hyperbola):
+        return f'Part.Hyperbola({vecstr(obj.Center)}, {obj.MajorRadius}, {obj.MinorRadius})'
+
+    if isinstance(obj, Part.ArcOfEllipse):
+        return f'Part.ArcOfEllipse({objectToText(obj.Ellipse)}, {obj.FirstParameter}, {obj.LastParameter})'
+
+    if isinstance(obj, Part.ArcOfParabola):
+        return f'Part.ArcOfParabola({objectToText(obj.Parabola)}, {obj.FirstParameter}, {obj.LastParameter})'
+
+    if isinstance(obj, Part.ArcOfHyperbola):
+        return f'Part.ArcOfHyperbola({objectToText(obj.Hyperbola)}, {obj.FirstParameter}, {obj.LastParameter})'
+
+    if isinstance(obj, Vector):
+        return vecstr(obj)
+
+    liststart = ''
+    if isinstance(obj, list):
+        liststart = '['
+        listend = ']'
+
+    if isinstance(obj, tuple):
+        liststart = '('
+        listend = ')'
+
+    if liststart != '':
+        sline = liststart
+        comma = False
+        for listele in obj:
+            if comma:
+                sline = sline + ', '
+            else:
+                comma = True
+
+            val = objectToText(listele, objectlist)
+            if val is not None:
+                sline = sline + val
+
+        sline += listend
+        return sline
+
+    stringobj = str(obj)
+    return stringobj
+
+def addSketch(obj, objname):
+    prop = obj.getPropertyByName('Geometry')
+    gflist = obj.GeometryFacadeList
+
+    n = 0
+    exposing = 0
+    exposed = []
+    for geo in prop:
+        objstr = objectToText(geo)
+
+        if exposing > 0:
+            exposed.append(n)
+            exposing = exposing - 1
+        else:
+            add_body_line(f'geo{n} = {objname}.addGeometry({objstr})')
+            if gflist[n].Construction:
+                add_body_line(f'{objname}.toggleConstruction(geo{n})')
+
+            if isinstance(geo, Part.BSplineCurve):
+                poles = len(geo.getPoles())
+                exposing = poles - 2
+                if exposing < 2:
+                    exposing = 2
+
+            if isinstance(geo, Part.ArcOfParabola):
+                exposing = 2
+
+            if isinstance(geo, Part.ArcOfHyperbola):
+                exposing = 3
+
+            if isinstance(geo, Part.ArcOfEllipse):
+                exposing = 4
+
+        n = n + 1
+
+    splinecount = 0
+    concount = 0
+    prop = obj.getPropertyByName('Constraints')
+    for con in obj.Constraints:
+        conargs = con.Value
+        contype = con.Type
+        if con.First < 0:
+            first = str(con.First)
+        else:
+            first = f'geo{con.First}'
+
+        if con.Second < 0:
+            sec = str(con.Second)
+        else:
+            sec = f'geo{con.Second}'
+
+        if con.Third < 0:
+            third = str(con.Third)
+        else:
+            third = f'geo{con.Third}'
+
+        if con.Type == 'Coincident':
+            conargs = f'{first}, {con.FirstPos}, {sec}, {con.SecondPos}'
+        elif con.Type == 'PointOnObject':
+            conargs = f'{first}, {con.FirstPos}, {sec}'
+
+        elif con.Type == 'Vertical':
+            if sec[:3] == 'geo':
+                # Two points.
+                conargs = f'{first}, {con.FirstPos}, {sec}, {con.SecondPos}'
+            else:
+                # Line.
+                conargs = str(first)
+
+        elif con.Type == 'Horizontal':
+            if sec[:3] == 'geo':
+                # Two points.
+                conargs = f'{first}, {con.FirstPos}, {sec}, {con.SecondPos}'
+            else:
+                # Line.
+                conargs = str(first)
+        elif con.Type == 'Parallel':
+            conargs = f'{first}, {sec}'
+
+        elif con.Type == 'PerpendicularViaPoint':
+            conargs = f'{first}, {sec}, {third}, {con.ThirdPos}'
+        elif con.Type == 'Perpendicular':
+            if con.FirstPos == 0:
+                conargs = f'{first}, {sec}'
+            elif third[:3] == 'geo':
+                contype = 'PerpendicularViaPoint'  # compatiblity to FreeCAD 2.20
+                conargs = f'{first}, {sec}, {third}, {con.ThirdPos}'
+            elif con.SecondPos == 0:
+                conargs = f'{first}, {con.FirstPos}, {sec}'
+            else:
+                conargs = f'{first}, {con.FirstPos}, {sec}, {con.SecondPos}'
+
+        elif con.Type == 'TangentViaPoint':
+            conargs = f'{first}, {sec}, {third}, {con.ThirdPos}'
+        elif con.Type == 'Tangent':
+            if con.Second < 0:
+                conargs = f'{first}, {con.FirstPos}'
+            elif third[:3] == 'geo':
+                contype = 'TangentViaPoint'  # compatiblity to FreeCAD 2.20
+                conargs = f'{first}, {sec}, {third}, {con.ThirdPos}'
+            elif con.SecondPos == 0:
+                conargs = f'{first}, {con.FirstPos}, {sec}'
+            else:
+                conargs = f'{first}, {con.FirstPos}, {sec}, {con.SecondPos}'
+
+        elif con.Type == 'Equal':
+            conargs = f'{first}, {sec}'
+
+        elif con.Type == 'Symmetric':
+            conargs = f'{first}, {con.FirstPos}, {sec}, {con.SecondPos}, {third}, {con.ThirdPos}'
+        elif con.Type == 'Block':
+            conargs = str(first)
+
+        elif con.Type == 'Distance':
+            if sec[:3] != 'geo':
+                conargs = f'{first}, {floatstr(con.Value)}'
+            elif con.FirstPos == 0:
+                conargs = f'{first}, {sec}, {floatstr(con.Value)}'
+            elif con.SecondPos == 0:
+                conargs = f'{first}, {con.FirstPos}, {sec}, {floatstr(con.Value)}'
+            else:
+                conargs = f'{first}, {con.FirstPos}, {sec}, {con.SecondPos}, {floatstr(con.Value)}'
+        elif con.Type == 'DistanceX' or con.Type == 'DistanceY':
+            if sec[:3] != 'geo':
+                conargs = f'{first}, {con.FirstPos}, {floatstr(con.Value)}'
+            else:
+                conargs = f'{first}, {con.FirstPos}, {sec}, {con.SecondPos}, {floatstr(con.Value)}'
+
+        elif con.Type == 'AngleViaPoint':
+            conargs = f'{first}, {sec}, {third}, {floatstr(con.Value)}'
+        elif con.Type == 'Angle':
+            if con.FirstPos == 0:
+                conargs = f'{first}, {sec}, {floatstr(con.Value)}'
+            elif third[:3] == 'geo':
+                contype = 'AngleViaPoint'  # compatiblity to FreeCAD 2.20
+                conargs = f'{first}, {sec}, {third}, {floatstr(con.Value)}'
+            else:
+                conargs = f'{first}, {con.FirstPos}, {sec}, {con.SecondPos}, {floatstr(con.Value)}'
+
+        elif con.Type == 'Weight' or con.Type == 'Radius' or con.Type == 'Diameter':
+            conargs = f'{first}, {floatstr(con.Value)}'
+            splinecount = 0
+
+        elif con.Type == 'InternalAlignment':
+            if con.Second > con.First:
+                contype = 'InternalAlignment:Sketcher::BSplineControlPoint'
+                conargs = f'{first}, {con.FirstPos}, {sec}, {splinecount}'
+                splineindex = con.Second
+                splinecount = splinecount + 1
+            else:
+                conargs = None
+
+        if conargs is not None:
+            add_body_line(
+                f"{objname}.addConstraint(Sketcher.Constraint('{contype}', {conargs}))")
+
+        if con.Name != "":
+            add_body_line(f"{objname}.renameConstraint({concount}, '{con.Name}')")
+
+        concount = concount + 1
+
+def addSpreadsheet(obj, objname):
+    for propname in obj.PropertiesList:
+        match = re.search('[A-Z]+[0-9]+', propname)
+        if match:
+            prop = obj.getPropertyByName(propname)
+            val = objectToText(prop)
+            add_body_line("{}.set('{}', {})".format(
+                objname, propname, val.replace("'", '')))
+            alias = obj.getAlias(propname)
+            if alias is not None:
+                add_body_line(f"{objname}.setAlias('{propname}', '{alias}')")
+
+    add_body_line('doc.recompute()')
+
+def floatstr(f):
+    return str(f)
+
+def vecstr(v):
+    return f'Vector({floatstr(v.x)}, {floatstr(v.y)}, {floatstr(v.z)})'
+
+def take_sketch_screenshot(sketch, filename):
+    """Take a proper screenshot of the sketch by hiding all other objects and opening it in edit mode"""
+    try:
+        doc = sketch.Document
+        
+        # Store current visibility states and hide all other objects
+        visibility_states = {}
+        for obj in doc.Objects:
+            visibility_states[obj.Name] = obj.ViewObject.Visibility
+            if obj != sketch:
+                obj.ViewObject.Visibility = False
+        
+        # Make sure the sketch is visible
+        sketch.ViewObject.Visibility = True
+        
+        # Store current active object
+        current_active = gui.ActiveDocument.ActiveView.getActiveObject('Edit')
+        
+        # Select only this sketch and deselect others
+        gui.Selection.clearSelection()
+        gui.Selection.addSelection(sketch)
+        
+        # Open the sketch in edit mode
+        gui.ActiveDocument.setEdit(sketch.Name, 0)
+        
+        # Wait for the sketch to open without blocking (process events)
+        import time
+        from PySide2.QtWidgets import QApplication
+        app_instance = QApplication.instance()
+        wait_until = time.time() + 2
+        while time.time() < wait_until:
+            if app_instance:
+                app_instance.processEvents()
+            time.sleep(0.01)
+        
+        # Fit the view to the sketch content
+        gui.SendMsgToActiveView("ViewFit")
+        
+        # Wait for view to update without blocking
+        wait_until = time.time() + 1.5
+        while time.time() < wait_until:
+            if app_instance:
+                app_instance.processEvents()
+            time.sleep(0.01)
+        
+        # Take the screenshot
+        gui.activeDocument().activeView().saveImage(filename, 1920, 1080, 'White')
+        
+        # Close edit mode
+        gui.ActiveDocument.resetEdit()
+        
+        # Restore visibility states
+        for obj in doc.Objects:
+            if obj.Name in visibility_states:
+                obj.ViewObject.Visibility = visibility_states[obj.Name]
+        
+        # Restore previous selection if any
+        if current_active:
+            gui.ActiveDocument.setEdit(current_active, 0)
+        
+        print(f"Sketch screenshot saved: {filename}")
+        return True
+        
+    except Exception as e:
+        print(f"Error taking sketch screenshot for {sketch.Label}: {str(e)}")
+        # Make sure we reset edit mode and restore visibility even if there's an error
+        try:
+            gui.ActiveDocument.resetEdit()
+            # Try to restore visibility states
+            for obj in doc.Objects:
+                if obj.Name in visibility_states:
+                    obj.ViewObject.Visibility = visibility_states[obj.Name]
+        except:
+            pass
+        return False
+
+def export_all_sketches(doc=None, output_folder=None, take_screenshots=True):
+    if doc is None:
+        doc = app.activeDocument()
+
+    if output_folder is None:
+        # output_folder = os.path.join(os.path.expanduser("~"), "FreeCAD_sketch_exports")
+        output_folder = r"C:/Users/yasin/Desktop/Code/freecad_sketch_parser/generated_code_n_pics"
+
+    if not os.path.exists(output_folder):
+        os.makedirs(output_folder)
+
+    sketches = [obj for obj in doc.Objects if obj.TypeId == 'Sketcher::SketchObject']
+
+    for sketch in sketches:
+        # Clear the script lines for each sketch
+        global script_lines
+        script_lines = []
+
+        # build sketch code
+        add_script_line('import FreeCAD as app')
+        add_script_line('import Sketcher, Part')
+        add_script_line('')
+        add_script_line(f'def createSketch_{varname(sketch)}(doc):')
+        addObject(doc, sketch, [sketch])
+        add_body_line(f'return {varname(sketch)}')
+        add_script_line('')
+        add_script_line('def make_doc():')
+        add_body_line(f"doc = app.newDocument('{doc.Name}')")
+        add_body_line(f"{varname(sketch)} = createSketch_{varname(sketch)}(doc)")
+        add_body_line('doc.recompute()')
+        add_script_line('')
+        add_script_line('make_doc()')
+
+        # write Python file
+        python_filename = os.path.join(output_folder, f'{doc.Name}_{varname(sketch)}.py')
+        with open(python_filename, 'w', encoding='utf-8') as f:
+            f.write('\n'.join(script_lines))
+        print(f'Exported sketch: {sketch.Label} -> {python_filename}')
+
+        # Take screenshot if requested
+        if take_screenshots:
+            screenshot_filename = os.path.join(output_folder, f'{doc.Name}_{varname(sketch)}.png')
+            success = take_sketch_screenshot(sketch, screenshot_filename)
+            if not success:
+                print(f"Failed to take screenshot for sketch: {sketch.Label}")
+
+# Usage:
+doc = app.activeDocument()
+export_all_sketches(doc, take_screenshots=True)
+
+# Close FreeCAD after the process is done
+print("Closing FreeCAD...")
+app.quit()
